@@ -72,7 +72,7 @@ Hook 不是操作系统沙箱。macOS 上子进程网络隔离能力有限，因
 
 ## 安装与卸载
 
-安装器将 Skill 复制到 `${CODEX_HOME:-$HOME/.codex}/skills/grok-build-delegator`，将 Hook 配置复制到 `${GROK_HOME:-$HOME/.grok}/hooks/`，生成受管清单并保留冲突目标备份。支持 `--dry-run`、幂等安装、拒绝静默覆盖非受管 Skill，以及在文件被用户修改后拒绝无提示卸载。
+安装器将 Skill 复制到 `${CODEX_HOME:-$HOME/.codex}/skills/grok-build-delegator`，将 Hook 配置和守卫脚本副本复制到 `${GROK_HOME:-$HOME/.grok}/hooks/`，确保 `strict` 沙箱中的 Hook 能读取守卫；随后生成受管清单并保留冲突目标备份。支持 `--dry-run`、幂等安装、拒绝静默覆盖非受管 Skill，以及在文件被用户修改后拒绝无提示卸载。
 
 ## 验收
 
@@ -81,3 +81,8 @@ Hook 不是操作系统沙箱。macOS 上子进程网络隔离能力有限，因
 - 在临时 `CODEX_HOME`/`GROK_HOME` 中完成安装、重复安装和卸载验证。
 - 在真实本机检查 Grok 二进制与认证状态；未认证时明确报告为真人调用的唯一阻塞，不伪造成功。
 
+## Skill 行为测试记录
+
+无 Skill 的只读基线评估主动提出了不存在且未核验的 `grok-build run/resume` 示例，并把隔离副本作为默认架构；它虽提示“不能直接当作已确认命令”，仍无法给出本机可执行调用。这证明 Skill 必须固定“先核验本机 CLI、只使用真实参数、由运行器实现缺失约束”的正向契约。
+
+加入 Skill 后，同一场景能够生成完整请求 JSON，使用 `grok --cwd ... --permission-mode dontAsk --sandbox strict --no-subagents --output-format streaming-json` 的真实调用形态，并明确不扩大范围、不信任 Grok 的完成声明、不自动切换供应商。真实冒烟还发现 `strict` 沙箱不能读取 `CODEX_HOME` 中的 Hook 脚本；回归测试驱动安装器把守卫副本迁入 `GROK_HOME` 后，Grok 成功读取 README、返回真实 sessionId，且工作区无新增变化。

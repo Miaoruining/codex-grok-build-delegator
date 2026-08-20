@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Grep|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"__GUARD_PATH__\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+
