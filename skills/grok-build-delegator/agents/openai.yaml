@@ -1,0 +1,5 @@
+interface:
+  display_name: "Grok Build Delegator"
+  short_description: "将编码实现委派给 Grok Build 并由 Codex 验收"
+  default_prompt: "使用 $grok-build-delegator 将当前编码任务交给本机 Grok Build 实现，并由 Codex 独立验收。"
+
