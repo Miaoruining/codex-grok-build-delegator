@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "skills" / "grok-build-delegator" / "scripts" / "run_grok.py"
+GUARD = ROOT / "skills" / "grok-build-delegator" / "scripts" / "guard_tool_use.py"
 
 
 def git(cwd, *args):
@@ -32,13 +34,24 @@ class RunGrokTests(unittest.TestCase):
         git(self.repo, "commit", "-m", "init")
         self.codex_home = base / "codex-home"
         self.grok_home = base / "grok-home"
+        self.guard_dst = self.grok_home / "hooks" / "codex-grok-build-delegator" / "guard_tool_use.py"
+        self.guard_dst.parent.mkdir(parents=True)
+        shutil.copy2(GUARD, self.guard_dst)
+        hook = {
+            "hooks": {"PreToolUse": [{"hooks": [{
+                "type": "command", "command": f"python3 {self.guard_dst}", "timeout": 5,
+            }]}]},
+        }
+        (self.grok_home / "hooks" / "codex-grok-build-delegator.json").write_text(
+            json.dumps(hook), encoding="utf-8"
+        )
         self.capture = base / "capture.json"
         self.fake = base / "fake-grok"
         self.fake.write_text(
             textwrap.dedent(
                 """\
                 #!/usr/bin/env python3
-                import json, os, sys, time
+                import json, os, subprocess, sys, time
                 from pathlib import Path
 
                 capture = os.environ.get("FAKE_GROK_CAPTURE")
@@ -47,16 +60,37 @@ class RunGrokTests(unittest.TestCase):
                         "argv": sys.argv[1:],
                         "delegated": os.environ.get("CODEX_GROK_DELEGATED"),
                         "policy": os.environ.get("CODEX_GROK_POLICY_FILE"),
+                        "policy_readable": Path(os.environ.get("CODEX_GROK_POLICY_FILE", "")).is_file(),
                         "secret": os.environ.get("XAI_API_KEY"),
                         "home": os.environ.get("HOME"),
                     }), encoding="utf-8")
+                if os.environ.get("FAKE_GROK_HOOK_FAILURE"):
+                    print(str(Path(os.environ["GROK_HOME"]) / "hooks" / "codex-grok-build-delegator" / "guard_tool_use.py") + ": Operation not permitted", file=sys.stderr)
+                tool_id = "fake-tool-1"
+                print(json.dumps({
+                    "type": "tool_call", "toolCallId": tool_id, "toolName": "read_file",
+                    "rawInput": {"target_file": "src/auth/login.py"},
+                }), flush=True)
+                if not os.environ.get("FAKE_GROK_HOOK_FAILURE") and not os.environ.get("FAKE_GROK_SKIP_HOOK"):
+                    guard = Path(os.environ["GROK_HOME"]) / "hooks" / "codex-grok-build-delegator" / "guard_tool_use.py"
+                    event = {
+                        "hookEventName": "pre_tool_use", "toolUseId": tool_id,
+                        "cwd": os.getcwd(), "workspaceRoot": os.getcwd(),
+                        "toolName": "read_file", "toolInput": {"target_file": "src/auth/login.py"},
+                    }
+                    subprocess.run([sys.executable, str(guard)], input=json.dumps(event), text=True, env=os.environ, check=False)
                 target = os.environ.get("FAKE_GROK_WRITE")
                 if target:
                     Path(target).write_text("after\\n", encoding="utf-8")
+                index_flag = os.environ.get("FAKE_GROK_INDEX_FLAG")
+                if index_flag:
+                    subprocess.run(["git", "update-index", "--assume-unchanged", index_flag], check=True)
                 delay = float(os.environ.get("FAKE_GROK_SLEEP", "0"))
                 if delay:
                     time.sleep(delay)
-                print(json.dumps({"type": "text", "data": "implemented"}))
+                echo_name = os.environ.get("FAKE_GROK_ECHO_ENV")
+                text = os.environ.get(echo_name, "") if echo_name else (os.environ.get("XAI_API_KEY") if os.environ.get("FAKE_GROK_ECHO_SECRET") else "implemented")
+                print(json.dumps({"type": "text", "data": text}))
                 print(json.dumps({
                     "type": "end",
                     "stopReason": "end_turn",
@@ -83,7 +117,10 @@ class RunGrokTests(unittest.TestCase):
             "execution_mode": "single",
             "allow_dependency_changes": False,
             "allowed_env": [
-                "FAKE_GROK_CAPTURE", "FAKE_GROK_WRITE", "FAKE_GROK_SLEEP", "FAKE_GROK_EXIT"
+                "FAKE_GROK_CAPTURE", "FAKE_GROK_WRITE", "FAKE_GROK_SLEEP", "FAKE_GROK_EXIT",
+                "FAKE_GROK_ECHO_SECRET", "FAKE_GROK_INDEX_FLAG",
+                "FAKE_GROK_HOOK_FAILURE", "FAKE_GROK_ECHO_ENV",
+                "FAKE_GROK_SKIP_HOOK",
             ],
         }
         request.update(overrides)
@@ -143,6 +180,30 @@ class RunGrokTests(unittest.TestCase):
         self.assertNotIn("--model", argv)
         self.assertEqual(capture["delegated"], "1")
         self.assertTrue(Path(capture["policy"]).is_file())
+        self.assertTrue(capture["policy_readable"])
+        self.assertTrue(Path(capture["policy"]).resolve().is_relative_to(self.grok_home.resolve()))
+        self.assertEqual(stat.S_IMODE(Path(capture["policy"]).stat().st_mode), 0o600)
+
+    def test_missing_installed_guard_blocks_before_cli(self):
+        self.guard_dst.unlink()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 22)
+        self.assertEqual(json.loads(result.stdout)["status"], "blocked")
+        self.assertFalse(self.capture.exists())
+
+    def test_hook_execution_failure_is_blocked(self):
+        result = self.invoke(env_overrides={"FAKE_GROK_HOOK_FAILURE": "1"})
+        self.assertEqual(result.returncode, 22)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertIn("Hook", payload["final_message"])
+
+    def test_tool_call_without_guard_audit_is_blocked(self):
+        result = self.invoke(env_overrides={"FAKE_GROK_SKIP_HOOK": "1"})
+        self.assertEqual(result.returncode, 22)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertIn("审计", payload["final_message"])
 
     def test_explicit_model_is_passed_and_reported(self):
         result = self.invoke(extra_args=["--model", "grok-4.5"])
@@ -177,14 +238,42 @@ class RunGrokTests(unittest.TestCase):
 
     def test_secret_is_passed_but_redacted_from_run_files(self):
         secret = "xai" + "-test-secret-value-123456"
-        result = self.invoke(env_overrides={"XAI_API_KEY": secret})
+        result = self.invoke(env_overrides={"XAI_API_KEY": secret, "FAKE_GROK_ECHO_SECRET": "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(secret, result.stdout)
         capture = json.loads(self.capture.read_text(encoding="utf-8"))
         self.assertEqual(capture["secret"], secret)
         run_dir = Path(json.loads(result.stdout)["run_directory"])
         for path in run_dir.rglob("*"):
             if path.is_file():
                 self.assertNotIn(secret, path.read_text(encoding="utf-8", errors="replace"))
+
+    def test_every_explicitly_allowed_environment_value_is_redacted(self):
+        secret = "database-super-secret-654321"
+        self.write_request(allowed_env=[
+            "FAKE_GROK_CAPTURE", "FAKE_GROK_WRITE", "FAKE_GROK_ECHO_ENV", "DATABASE_PASSWORD",
+        ])
+        result = self.invoke(env_overrides={
+            "DATABASE_PASSWORD": secret,
+            "FAKE_GROK_ECHO_ENV": "DATABASE_PASSWORD",
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(secret, result.stdout)
+        run_dir = Path(json.loads(result.stdout)["run_directory"])
+        for path in run_dir.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(secret, path.read_text(encoding="utf-8", errors="replace"))
+
+    def test_short_pin_in_sensitive_environment_name_is_redacted(self):
+        secret = "482913"
+        self.write_request(allowed_env=[
+            "FAKE_GROK_CAPTURE", "FAKE_GROK_WRITE", "FAKE_GROK_ECHO_ENV", "ACCESS_PIN",
+        ])
+        result = self.invoke(env_overrides={"ACCESS_PIN": secret, "FAKE_GROK_ECHO_ENV": "ACCESS_PIN"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(secret, result.stdout)
+        run_dir = Path(json.loads(result.stdout)["run_directory"])
+        self.assertNotIn(secret, (run_dir / "stdout.ndjson").read_text(encoding="utf-8"))
 
     def test_run_records_are_private(self):
         result = self.invoke()
@@ -200,6 +289,26 @@ class RunGrokTests(unittest.TestCase):
         result = self.invoke()
         self.assertEqual(result.returncode, 22)
         self.assertIn("single", json.loads(result.stdout)["final_message"])
+
+    def test_index_flag_change_is_blocked_even_when_status_hides_content(self):
+        result = self.invoke(env_overrides={"FAKE_GROK_INDEX_FLAG": "src/auth/login.py"})
+        self.assertEqual(result.returncode, 22)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertIn("index", payload["final_message"].lower())
+
+    def test_timeout_does_not_hide_out_of_scope_change_or_create_resume_state(self):
+        outside = self.repo / "outside.txt"
+        result = self.invoke(
+            extra_args=["--timeout", "1.0"],
+            env_overrides={"FAKE_GROK_SLEEP": "5", "FAKE_GROK_WRITE": str(outside)},
+        )
+        self.assertEqual(result.returncode, 22)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertIn("越界", payload["final_message"])
+        self.assertIn("超时", payload["final_message"])
+        self.assertFalse((Path(payload["run_directory"]) / "session-state.json").exists())
 
 
 if __name__ == "__main__":

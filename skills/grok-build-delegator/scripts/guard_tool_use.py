@@ -6,10 +6,9 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sys
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterable, List, Sequence
+from typing import Any, Dict, Iterable, List
 
 
 class PolicyViolation(ValueError):
@@ -23,7 +22,10 @@ class HookConfigurationError(ValueError):
 READ_TOOLS = {"Read", "Grep", "Glob", "ListDir", "read_file", "grep", "list_dir"}
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "search_replace", "write_file"}
 BASH_TOOLS = {"Bash", "run_terminal_command"}
-PATH_KEYS = ("file_path", "filePath", "path", "target", "directory")
+PATH_KEYS = (
+    "file_path", "filePath", "path", "target", "target_file", "targetFile",
+    "directory",
+)
 DEPENDENCY_FILES = {
     "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
     "pyproject.toml", "poetry.lock", "requirements.txt", "pdm.lock",
@@ -34,21 +36,6 @@ SENSITIVE_NAMES = {
     ".env", ".git", ".ssh", ".aws", ".gnupg", ".npmrc", ".pypirc",
     "id_rsa", "id_ed25519", "credentials", "auth.json",
 }
-READ_ONLY_COMMANDS = {
-    "pwd", "ls", "find", "rg", "grep", "sed", "head", "tail", "wc",
-    "stat", "file", "tree", "test", "which", "true", "false",
-}
-GIT_READ_SUBCOMMANDS = {
-    "status", "diff", "log", "show", "rev-parse", "ls-files", "grep",
-    "describe", "name-rev", "cat-file", "branch",
-}
-EXTERNAL_COMMANDS = {
-    "gh", "curl", "wget", "ssh", "scp", "sftp", "rsync", "ftp",
-    "kubectl", "helm", "terraform", "pulumi", "vercel", "netlify",
-    "aws", "gcloud", "az", "docker", "podman",
-}
-
-
 def deny(reason: str) -> int:
     print(json.dumps({"decision": "deny", "reason": reason}, ensure_ascii=False))
     print(reason, file=sys.stderr)
@@ -134,7 +121,7 @@ def extract_paths(tool_input: Dict[str, Any]) -> List[str]:
 def validate_read(tool_input: Dict[str, Any], workspace: Path, cwd: Path) -> None:
     paths = extract_paths(tool_input)
     if not paths:
-        return
+        raise PolicyViolation("读取工具未提供可验证路径")
     for value in paths:
         relative = resolve_relative(value, workspace, cwd)
         if is_sensitive(relative):
@@ -164,81 +151,14 @@ def validate_write(tool_input: Dict[str, Any], policy: Dict[str, Any], workspace
             raise PolicyViolation(f"删除未获逐项批准：{relative}")
 
 
-def has_shell_indirection(command: str) -> bool:
-    return bool(re.search(r"\$\(|`|(^|[^|])\|([^|]|$)|&&|\|\||;|>|<|\n|\r|(?<!&)&(?!&)", command))
-
-
-def shell_tokens(command: str) -> List[str]:
-    try:
-        return shlex.split(command, posix=True)
-    except ValueError as exc:
-        raise PolicyViolation(f"无法安全解析 Bash 命令：{exc}") from exc
-
-
-def command_name(tokens: Sequence[str]) -> str:
-    index = 0
-    while index < len(tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[index]):
-        index += 1
-    if index >= len(tokens):
-        return ""
-    if tokens[index] == "env":
-        index += 1
-        while index < len(tokens) and (tokens[index].startswith("-") or "=" in tokens[index]):
-            index += 1
-    return Path(tokens[index]).name if index < len(tokens) else ""
-
-
-def validate_git(tokens: Sequence[str]) -> None:
-    try:
-        index = next(i for i, token in enumerate(tokens) if Path(token).name == "git")
-    except StopIteration:
-        raise PolicyViolation("无法解析 Git 命令")
-    args = list(tokens[index + 1 :])
-    while args and args[0].startswith("-"):
-        if args[0] in {"-C", "--git-dir", "--work-tree", "-c"}:
-            raise PolicyViolation("Git 路径或配置覆盖未获批准")
-        args.pop(0)
-    if not args or args[0] not in GIT_READ_SUBCOMMANDS:
-        raise PolicyViolation("拒绝 Git 写操作")
-    if args[0] == "branch" and args[1:] not in ([], ["--show-current"]):
-        raise PolicyViolation("拒绝 Git 写操作")
-
-
-def validate_shell_paths(tokens: Sequence[str], workspace: Path, cwd: Path) -> None:
-    for token in tokens[1:]:
-        if token == "--":
-            continue
-        candidate = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
-        if candidate.startswith("-") or not candidate:
-            continue
-        relative = resolve_relative(candidate, workspace, cwd)
-        if is_sensitive(relative):
-            raise PolicyViolation(f"拒绝读取敏感路径：{relative}")
-
-
-def validate_bash(tool_input: Dict[str, Any], policy: Dict[str, Any], workspace: Path, cwd: Path) -> None:
+def validate_bash(tool_input: Dict[str, Any], policy: Dict[str, Any]) -> None:
     command = tool_input.get("command")
     if not isinstance(command, str) or not command.strip():
         raise PolicyViolation("Bash 命令为空")
     command = command.strip()
     if command in policy.get("validation_commands", []):
         return
-    if has_shell_indirection(command):
-        raise PolicyViolation("未批准的命令串联、替换或重定向")
-    tokens = shell_tokens(command)
-    name = command_name(tokens)
-    if name in EXTERNAL_COMMANDS:
-        raise PolicyViolation(f"拒绝外部系统操作：{name}")
-    if name == "git":
-        validate_shell_paths(tokens, workspace, cwd)
-        validate_git(tokens)
-        return
-    if name in READ_ONLY_COMMANDS:
-        validate_shell_paths(tokens, workspace, cwd)
-        return
-    if name in {"rm", "rmdir", "unlink", "mv"}:
-        raise PolicyViolation("删除或移动命令未获批准")
-    raise PolicyViolation(f"Bash 命令未批准：{name or command}")
+    raise PolicyViolation(f"Bash 命令未批准：{command}")
 
 
 def evaluate(event: Dict[str, Any], policy: Dict[str, Any]) -> None:
@@ -260,12 +180,38 @@ def evaluate(event: Dict[str, Any], policy: Dict[str, Any]) -> None:
     elif tool_name in WRITE_TOOLS:
         validate_write(tool_input, policy, workspace, cwd)
     elif tool_name in BASH_TOOLS:
-        validate_bash(tool_input, policy, workspace, cwd)
+        validate_bash(tool_input, policy)
+    else:
+        raise PolicyViolation(f"未批准的工具：{tool_name}")
+
+
+def write_audit(event: Dict[str, Any], decision: str) -> None:
+    audit_value = os.environ.get("CODEX_GROK_AUDIT_FILE")
+    run_id = os.environ.get("CODEX_GROK_RUN_ID")
+    if not audit_value or not run_id:
+        raise HookConfigurationError("缺少守卫审计文件或运行 ID")
+    record = {
+        "run_id": run_id,
+        "tool_use_id": event.get("toolUseId") or event.get("tool_use_id"),
+        "tool_name": event.get("toolName") or event.get("tool_name"),
+        "decision": decision,
+    }
+    payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(Path(audit_value), flags, 0o600)
+    try:
+        os.write(descriptor, payload)
+    finally:
+        os.close(descriptor)
+    Path(audit_value).chmod(0o600)
 
 
 def main() -> int:
     if os.environ.get("CODEX_GROK_DELEGATED") != "1":
         return 0
+    event: Dict[str, Any] = {}
     policy_file = os.environ.get("CODEX_GROK_POLICY_FILE")
     if not policy_file:
         print("缺少 CODEX_GROK_POLICY_FILE", file=sys.stderr)
@@ -276,10 +222,20 @@ def main() -> int:
             raise HookConfigurationError("Hook 输入必须是 JSON 对象")
         policy = load_json(Path(policy_file))
         evaluate(event, policy)
+        write_audit(event, "allow")
         return 0
     except PolicyViolation as exc:
-        return deny(str(exc))
+        reason = str(exc)
+        try:
+            write_audit(event, "deny")
+        except (HookConfigurationError, OSError) as audit_exc:
+            reason += f"；守卫审计失败：{audit_exc}"
+        return deny(reason)
     except (HookConfigurationError, OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        try:
+            write_audit(event, "configuration_error")
+        except (HookConfigurationError, OSError):
+            pass
         print(f"守卫配置错误：{exc}", file=sys.stderr)
         return 1
 

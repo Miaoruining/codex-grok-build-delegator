@@ -1,4 +1,5 @@
 import re
+import json
 import unittest
 from pathlib import Path
 
@@ -87,6 +88,13 @@ class RepositoryContractTests(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         self.assertIn("Apache License", text)
         self.assertIn("Version 2.0", text)
+
+    def test_pre_tool_hook_matches_every_tool_for_default_deny(self):
+        hook = json.loads(
+            (SKILL / "hooks" / "codex-grok-build-delegator.json").read_text(encoding="utf-8")
+        )
+        group = hook["hooks"]["PreToolUse"][0]
+        self.assertNotIn("matcher", group)
 
 
 if __name__ == "__main__":

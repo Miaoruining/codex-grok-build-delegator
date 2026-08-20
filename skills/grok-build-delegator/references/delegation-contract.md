@@ -64,15 +64,17 @@ Runner 的标准输出只打印一个结果 JSON：
 
 ## 守卫语义
 
-全局 Hook 位于 `${GROK_HOME:-$HOME/.grok}/hooks/codex-grok-build-delegator.json`，其守卫脚本副本位于同一 `GROK_HOME` 的受管子目录，避免 `strict` 沙箱拒绝读取 `CODEX_HOME`。Runner 设置 `CODEX_GROK_DELEGATED=1` 和私有策略路径后才启用；用户手动运行 Grok 时守卫直接退出 0。
+全局 Hook 位于 `${GROK_HOME:-$HOME/.grok}/hooks/codex-grok-build-delegator.json`，其守卫脚本副本位于同一 `GROK_HOME` 的受管子目录，避免 `strict` 沙箱拒绝读取 `CODEX_HOME`。Runner 设置 `CODEX_GROK_DELEGATED=1` 和私有策略路径后才启用；策略的审计副本保存在 `CODEX_HOME`，供严格沙箱读取的运行副本保存在 `GROK_HOME` 的受管私有目录。启动 Grok 前，Runner 会用真实 `target_file` 事件验证 Hook 配置中的实际命令能读取策略并作出拒绝。用户手动运行 Grok 时守卫直接退出 0。
 
 Grok 的 PreToolUse 输入使用 `hookEventName`、`workspaceRoot`、`toolName` 和 `toolInput`。策略违规时守卫在 stdout 返回 `{"decision":"deny","reason":"..."}` 并退出 2；配置错误、崩溃、超时和畸形输出按 Grok 规则 fail-open，因此 Hook 必须与 `dontAsk`、`strict` 沙箱、窄 `allowed_paths`、环境清理和 Codex 事后审查组合使用。
+
+每次真实工具调用还会在 `GROK_HOME` 私有运行目录追加一条仅含运行 ID、工具调用 ID、工具名和决策的审计记录。Runner 将 streaming JSON 中的 `tool_call` 与这些记录逐项核对；缺失、格式错误或出现配置错误时整轮标记为 `blocked`。
 
 受保护范围：
 
 - `Read`/`Grep` 拒绝仓库外和敏感路径。
 - `Edit`/`Write` 只允许命中 `allowed_paths`，依赖清单需要显式批准，删除需要逐项批准。
-- `Bash` 允许精确 `validation_commands` 和有限只读命令；拒绝 Git 写操作、部署/发布、外部账号写操作、未批准依赖变更、未批准删除、重定向和命令替换。
+- `Bash` 只允许与 `validation_commands` 完全一致的命令；其他命令全部默认拒绝。
 
 ## 验收与返修
 

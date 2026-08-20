@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import tempfile
 from datetime import datetime, timezone
@@ -34,11 +35,15 @@ def iter_files(root: Path) -> Iterable[Path]:
 
 
 def render_hook(template: Path, guard_path: Path) -> str:
-    escaped = str(guard_path).replace("\\", "\\\\").replace('"', '\\"')
-    text = template.read_text(encoding="utf-8")
-    if "__GUARD_PATH__" not in text:
+    try:
+        value = json.loads(template.read_text(encoding="utf-8"))
+        handler = value["hooks"]["PreToolUse"][0]["hooks"][0]
+    except (OSError, json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        raise InstallerError(f"Hook 模板结构无效：{exc}") from exc
+    if "__GUARD_PATH__" not in str(handler.get("command", "")):
         raise InstallerError("Hook 模板缺少 __GUARD_PATH__ 占位符")
-    return text.replace("__GUARD_PATH__", escaped)
+    handler["command"] = "python3 " + shlex.quote(str(guard_path))
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
 
 
 def write_private(path: Path, content: str) -> None:
@@ -51,6 +56,8 @@ def write_private(path: Path, content: str) -> None:
 
 def chmod_private_tree(root: Path) -> None:
     for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            continue
         if path.is_dir():
             path.chmod(0o700)
         elif path.is_file():
@@ -93,8 +100,7 @@ def read_manifest(path: Path) -> Optional[Dict[str, Any]]:
 
 
 def verify_manifest(manifest: Dict[str, Any], skill_dst: Path, hook_dst: Path, guard_dst: Path) -> None:
-    all_current = installed_hashes(skill_dst, hook_dst, guard_dst)
-    current = {key: all_current.get(key) for key in manifest["files"]}
+    current = installed_hashes(skill_dst, hook_dst, guard_dst)
     if current != manifest["files"]:
         changed = sorted(set(current) ^ set(manifest["files"]) | {key for key in set(current) & set(manifest["files"]) if current[key] != manifest["files"][key]})
         raise InstallerError("受管安装已被修改，拒绝覆盖或卸载：" + ", ".join(changed))
@@ -132,14 +138,15 @@ def install(repo_root: Path, codex_home: Path, grok_home: Path, dry_run: bool) -
     guard_src = skill_src / "scripts" / "guard_tool_use.py"
     control_root = codex_home / "grok-delegation"
     manifest_path = control_root / MANIFEST_NAME
+    for target in (skill_dst, hook_dst, guard_root):
+        if target.is_symlink():
+            raise InstallerError(f"受管安装目标不得是符号链接：{target}")
     rendered = render_hook(template, guard_dst)
     desired = desired_hashes(skill_src, rendered, guard_src)
     manifest = read_manifest(manifest_path)
 
     if manifest:
         verify_manifest(manifest, skill_dst, hook_dst, guard_dst)
-        if "guard" not in manifest["files"] and guard_root.exists():
-            raise InstallerError(f"新版守卫目标已存在且不受旧清单管理：{guard_root}")
         if installed_hashes(skill_dst, hook_dst, guard_dst) == desired:
             return {"changed": False, "dry_run": dry_run, "skill": str(skill_dst), "hook": str(hook_dst)}
 
@@ -181,17 +188,22 @@ def install(repo_root: Path, codex_home: Path, grok_home: Path, dry_run: bool) -
     return {"changed": True, "dry_run": False, "skill": str(skill_dst), "hook": str(hook_dst), "backup": str(backup) if backup else None}
 
 
-def purge_managed_data(control_root: Path) -> None:
+def purge_run_directories(runs: Path) -> None:
+    if not runs.is_dir():
+        return
+    for path in runs.iterdir():
+        if path.is_dir() and (path / ".codex-grok-delegation-run").is_file():
+            shutil.rmtree(path)
+    if not any(runs.iterdir()):
+        runs.rmdir()
+
+
+def purge_managed_data(control_root: Path, grok_home: Path) -> None:
     requests = control_root / "requests"
     if requests.is_dir():
         shutil.rmtree(requests)
-    runs = control_root / "runs"
-    if runs.is_dir():
-        for path in runs.iterdir():
-            if path.is_dir() and (path / ".codex-grok-delegation-run").is_file():
-                shutil.rmtree(path)
-        if not any(runs.iterdir()):
-            runs.rmdir()
+    purge_run_directories(control_root / "runs")
+    purge_run_directories(grok_home / "codex-grok-build-delegator" / "runs")
 
 
 def uninstall(codex_home: Path, grok_home: Path, dry_run: bool, purge_data: bool) -> Dict[str, Any]:
@@ -215,5 +227,5 @@ def uninstall(codex_home: Path, grok_home: Path, dry_run: bool, purge_data: bool
         shutil.rmtree(guard_root)
     manifest_path.unlink()
     if purge_data:
-        purge_managed_data(control_root)
+        purge_managed_data(control_root, grok_home)
     return {"changed": True, "dry_run": False, "skill": str(skill_dst), "hook": str(hook_dst)}
